@@ -52,7 +52,7 @@ function miniDeps() {
     loadContent: (env, ctx) => loadUserContentCacheOnly(env, ctx, makeCounters()),
     searchConfig: (env) => __searchConfigForApi(env),
     integrity: (db) => contentCacheIntegrityCached(db),
-    getBlockedMode: (env, uid, ctx) => getBlockedModeUserFast(env, uid, ctx),
+    getBlockedMode: (env, uid, ctx) => getBlockedModeUserFast(env, uid, ctx, { edgeMaxAgeSec: EDGE_BLOCK_MINIAPP_MAX_AGE_SEC }),
     isAdmin: (env, uid) => parseAdmins(env).includes(Number(uid)),
     membershipConfigured: (env) => membershipCheckerConfigured(env),
     checkMembership: (env, uid) => checkRequiredMembership(env, uid),
@@ -171,12 +171,13 @@ const __handler = {
           const appChatId = earlyMsg.chat && earlyMsg.chat.id
           if (appChatType !== 'private' || !appFrom) return ok('app_non_private_ignored')
           try {
-            const appBlock = await getBlockedModeUserFast(env, appFrom.id, ctx)
+            const appNeedM = !parseAdmins(env).includes(Number(appFrom.id)) && membershipCheckerConfigured(env)
+            const [appBlock, mm] = await Promise.all([
+              getBlockedModeUserFast(env, appFrom.id, ctx).catch(() => 0),
+              appNeedM ? checkRequiredMembership(env, appFrom.id) : null
+            ])
             if (appBlock) return ok('app_blocked')
-            if (!parseAdmins(env).includes(Number(appFrom.id)) && membershipCheckerConfigured(env)) {
-              const mm = await checkRequiredMembership(env, appFrom.id)
-              if (!mm.ok || !mm.member) return ok('app_membership_denied')
-            }
+            if (appNeedM && (!mm || !mm.ok || !mm.member)) return ok('app_membership_denied')
             const appUrl = String(env.MINIAPP_URL || (url.origin + '/app/'))
             const appSend = await tgFetchWithTimeout(TG(env) + '/sendMessage', {
               method: 'POST', headers: CTH,
@@ -206,6 +207,13 @@ const __handler = {
           // Monitor /start before membership and block checks so denied/blocked users
           // are still visible to the monitor without receiving any bot response.
           queueMonitorUpdate(env, ctx, update, earlyMsg, earlyFrom, earlyChatId);
+
+          // SPEED: content + ban lookups start NOW, in parallel with the membership check, instead of
+          // one after another. Results are only used after the membership gate has passed.
+          const startDbP = (env && env.DB && typeof env.DB.get === 'function')
+            ? bgTrack(ctx, loadUserContentCacheOnly(env, ctx, counters).catch((e) => { console.error('START_EARLY_LOAD_ERROR', e && e.message ? e.message : String(e)); return null; }))
+            : Promise.resolve(null)
+          const startBlkP = bgTrack(ctx, getBlockedModeUserFast(env, earlyFrom && earlyFrom.id, ctx).catch(() => 0))
 
           if (earlyFrom && !parseAdmins(env).includes(Number(earlyFrom.id)) && membershipCheckerConfigured(env)) {
             const membership = await checkRequiredMembership(env, earlyFrom.id);
@@ -238,7 +246,7 @@ const __handler = {
             // Reading the shared RAM/edge copy first avoids one KV read per /start.
             let startDb = null
             try {
-              startDb = await loadUserContentCacheOnly(env, ctx, counters)
+              startDb = await startDbP
             } catch (e) {
               console.error('START_EARLY_LOAD_ERROR', e && e.message ? e.message : String(e))
             }
@@ -256,7 +264,7 @@ const __handler = {
 
             let earlyBlockMode = 0;
             try {
-              earlyBlockMode = await getBlockedModeUserFast(env, earlyFrom && earlyFrom.id, ctx);
+              earlyBlockMode = await startBlkP;
             } catch (_) {}
             if (earlyBlockMode === 1) return new Response('{"ok":true}', { headers: { 'content-type': 'application/json' } });
             if (earlyBlockMode === 2) {
@@ -426,6 +434,21 @@ const __handler = {
         // This is deliberately fire-and-forget, so monitoring never delays the bot.
         queueMonitorUpdate(env, ctx, update, msg, from, chat_id);
 
+        // SPEED: for regular users, the ban lookup, the content snapshot and (only when it will be needed)
+        // the stored D1 path are started NOW, all in parallel with the membership check. Previously these
+        // ran one after another (membership -> ban -> content -> path), so a new Worker instance paid every
+        // latency in sequence. The results are used only AFTER the gates pass, exactly as before.
+        let preBlkP = null, preDbP = null, prePathP = null;
+        if (from && from.id && !isAdmin && chat_id && !(!isCq && /^\/check(?:@[A-Za-z0-9_]+)?$/i.test(text))) {
+          preBlkP = bgTrack(ctx, getBlockedModeUserFast(env, from.id, ctx).catch(() => 0));
+          if (env.DB) preDbP = bgTrack(ctx, loadUserContentCacheOnly(env, ctx, counters).catch((e) => { console.error("content load error:", e); return null; }));
+          const cqDataPre = isCq ? String((update.callback_query && update.callback_query.data) || "") : "";
+          const needsPath = !isCq && !!text && !replyButtonMeta.target && !replyButtonMeta.navNode &&
+            !text.startsWith("/") && text !== "Home" && text !== "🏠 Home" &&
+            !(text.length <= 100 && tryEvaluateCalculator(text) !== null);
+          if (needsPath && env.SQL && !cqDataPre) prePathP = bgTrack(ctx, d1PrefetchPath(env, "path:user:" + chat_id, counters));
+        }
+
         // /check is the explicit, immediate membership verification command.
         // It always bypasses the 30-second cache. Non-members receive no response.
         if (!isCq && /^\/check(?:@[A-Za-z0-9_]+)?$/i.test(text)) {
@@ -494,7 +517,7 @@ const __handler = {
         if (isCq && String((update.callback_query && update.callback_query.data) || "").startsWith("U|")) {
           return await handleFastUserInlineCallback({
             env, ctx, update, cq: update.callback_query, chatId: chat_id, from,
-            updateId: thisUpdateId, counters, perf, ok
+            updateId: thisUpdateId, counters, perf, ok, preBlkP, preDbP
           });
         }
 
@@ -704,7 +727,7 @@ const __handler = {
           const t_blk_start = performance.now();
           const __uid = (from && from.id) || (msg && msg.chat && msg.chat.id) || null;
           if (__uid) {
-            const __mode = await (isAdmin ? getBlockedModeCached(env, __uid, ctx) : getBlockedModeUserFast(env, __uid, ctx));
+            const __mode = await ((preBlkP && from && __uid === from.id) ? preBlkP : (isAdmin ? getBlockedModeCached(env, __uid, ctx) : getBlockedModeUserFast(env, __uid, ctx)));
             perf.blk = performance.now() - t_blk_start;
             if (__mode === 1) {
               return ok("blocked_silent"); // Silent drop
@@ -747,7 +770,7 @@ const __handler = {
         let db = null;
         try {
           const t_db_start = performance.now();
-          db = await loadUserContentCacheOnly(env, ctx, counters);
+          db = await (preDbP || loadUserContentCacheOnly(env, ctx, counters));
           // Admin/user content display is cache-only. Never reconstruct the full
           // content tree from D1 because a content-cache miss is handled as a
           // temporary published-cache condition. D1 is reserved for explicit
@@ -1041,23 +1064,41 @@ const __handler = {
         const upathKey = "path:user:" + chat_id;
         const isPrivateChat = Number(chat_id) > 0;
 
+        // SPEED: the LAST message of a press is handed back to Telegram inside this webhook's HTTP
+        // response (official Bot API feature) instead of a separate Worker -> Telegram request. Earlier
+        // messages are still sent (and awaited) first, so the order is unchanged. Admin chats and anything
+        // that needs a result/fallback (HTML parse_mode, albums, long sequences) keep the normal path.
+        const canDeferReply = !isAdmin;
+        const replySimple = async (tag, msgText, msgExtra) => {
+          const m = canDeferReply ? tgMessageMethod(chat_id, msgText, msgExtra) : null;
+          if (m) return ok(tag, m);
+          await tgSend(env, chat_id, msgText, msgExtra);
+          return json({ ok: true });
+        };
+        const replyMenuThenContents = async (tag, menuText, menuExtra, contentNode) => {
+          if (canDeferReply && !contentHasSteps(contentNode)) return await replySimple(tag, menuText, menuExtra);
+          await tgSend(env, chat_id, menuText, menuExtra);
+          if (contentNode) {
+            const m2 = await sendAllContents(env, chat_id, contentNode, { deferLast: canDeferReply });
+            if (m2) return ok(tag, m2);
+          }
+          return json({ ok: true });
+        };
+
         // Built-in Lightweight Calculator. A real Reply Keyboard button always
         // carries replyButtonMeta, so labels such as "1-2" are treated as buttons,
         // not as calculator expressions.
         if (!replyButtonMeta.target && text && text.length <= 100) {
           const calcResult = tryEvaluateCalculator(text);
           if (calcResult !== null) {
-            await tgSend(env, chat_id, calcResult, { skipBlockCheck: true });
-            return json({ ok: true });
+            return await replySimple("calc", calcResult, { skipBlockCheck: true });
           }
         }
 
         if (!replyButtonMeta.target && (text === "Home" || text === "🏠 Home")) {
           d1SetPath(env, upathKey, [db.root_id], counters, ctx);
           const n = db.nodes[String(db.root_id)];
-          await tgSend(env, chat_id, "Please choose from the menu:", isPrivateChat ? { reply_markup: replyKbFromNode(db, n, false), skipBlockCheck: true } : { skipBlockCheck: true });
-          await sendAllContents(env, chat_id, n);
-          return json({ ok: true });
+          return await replyMenuThenContents("home", "Please choose from the menu:", isPrivateChat ? { reply_markup: replyKbFromNode(db, n, false), skipBlockCheck: true } : { skipBlockCheck: true }, n);
         }
 
         // Never let an older concurrent message continue into path resolution.
@@ -1114,16 +1155,24 @@ const __handler = {
             const currentPath = await d1GetPath(env, upathKey, db.root_id, counters);
             const safePath = Array.isArray(currentPath) && currentPath.length ? currentPath : [db.root_id];
             const currentNode = db.nodes[String(safePath[safePath.length - 1])] || db.nodes[String(db.root_id)];
-            await tgSend(env, chat_id, "🔄 The menu was updated. Here is the current menu:", {
+            return await replySimple("menu_updated", "🔄 The menu was updated. Here is the current menu:", {
               reply_markup: isPrivateChat ? replyKbFromNode(db, currentNode, safePath.length === 2) : undefined,
               skipBlockCheck: true
             });
-            return json({ ok: true });
           }
         } else {
-          // Manual text input / legacy buttons: preserve the existing path-based
-          // resolver, including its safe duplicate-name rules.
-          upath = await d1GetPath(env, upathKey, db.root_id, counters);
+          // A new-style Back button names the menu it belongs to: rebuild the path from the content tree
+          // (zero D1 reads). Only plain/typed text and old keyboards still read the stored path.
+          const navId = (replyButtonMeta.navNode && (text === "Back" || text === "⬅️ Back")) ? Number(replyButtonMeta.navNode) : 0;
+          const navNode = navId ? (db.nodes && db.nodes[String(navId)]) : null;
+          if (navNode) {
+            upath = buildPathToNode(db, navId);
+            if (!Array.isArray(upath) || !upath.length || Number(upath[upath.length - 1]) !== navId) upath = [db.root_id];
+          } else {
+            // Manual text input / legacy buttons: preserve the existing path-based
+            // resolver, including its safe duplicate-name rules.
+            upath = await d1GetPath(env, upathKey, db.root_id, counters, prePathP);
+          }
           if (thisUpdateId != null && isObsoleteClick(chat_id, thisUpdateId)) return ok("obsolete_text_after_path");
           // d1GetPath returns a private copy, so pop()/push() below cannot mutate shared cache state.
           unode = db.nodes[String(upath[upath.length - 1])];
@@ -1146,13 +1195,12 @@ const __handler = {
           const atRoot = Number(n.id) === Number(db.root_id);
           const title = atRoot ? null : ((n.name || "").trim() || null);
 
-          await tgSend(
-            env, chat_id,
+          return await replyMenuThenContents(
+            "back",
             atRoot ? "Please choose from the menu:" : (title || getWelcome(db)),
-            isPrivateChat ? { reply_markup: replyKbFromNode(db, n, upath.length === 2), skipBlockCheck: true } : { skipBlockCheck: true }
+            isPrivateChat ? { reply_markup: replyKbFromNode(db, n, upath.length === 2), skipBlockCheck: true } : { skipBlockCheck: true },
+            atRoot ? null : n
           );
-          if (!atRoot) await sendAllContents(env, chat_id, n);
-          return json({ ok: true });
         }
 
         // Resilient Button Matching & Leaf Node Handling.
@@ -1264,12 +1312,12 @@ const __handler = {
             // Folder node: Navigate into sub-menu
             upath.push(targetChild.id);
             d1SetPath(env, upathKey, upath, counters, ctx);
-            await tgSend(
-              env, chat_id,
+            return await replyMenuThenContents(
+              "open_folder",
               title || getWelcome(db),
-              isPrivateChat ? { reply_markup: replyKbFromNode(db, targetChild, upath.length === 2), skipBlockCheck: true } : { skipBlockCheck: true }
+              isPrivateChat ? { reply_markup: replyKbFromNode(db, targetChild, upath.length === 2), skipBlockCheck: true } : { skipBlockCheck: true },
+              targetChild
             );
-            await sendAllContents(env, chat_id, targetChild);
           } else {
             // Leaf node: DO NOT enter a new menu! Keep existing keyboard intact!
             d1SetPath(env, upathKey, upath, counters, ctx);
@@ -1287,9 +1335,10 @@ const __handler = {
               // Deliver all content items in order. When a stale reply keyboard
               // is detected, its replacement is attached to the first actual
               // response message instead of sending a separate notice.
-              await sendAllContents(env, chat_id, targetChild, { reply_markup: refreshKeyboard });
+              const lastM = await sendAllContents(env, chat_id, targetChild, { reply_markup: refreshKeyboard, deferLast: canDeferReply });
+              if (lastM) return ok("leaf", lastM);
             } else {
-              await tgSend(env, chat_id, "— No content available in this section currently —", {
+              return await replySimple("leaf_empty", "— No content available in this section currently —", {
                 ...(refreshKeyboard ? { reply_markup: refreshKeyboard } : {}),
                 skipBlockCheck: true
               });
@@ -1301,8 +1350,7 @@ const __handler = {
 
         // Invalid expressions fall through to the normal text nudge.
         // Stray text nudge
-        await tgSend(env, chat_id, "Use the menu buttons to navigate, or send /start.");
-        return json({ ok: true });
+        return await replySimple("nudge", "Use the menu buttons to navigate, or send /start.", {});
       }
 
       return new Response("ok");
@@ -1407,6 +1455,13 @@ export default {
 const TG = (env) => "https://api.telegram.org/bot" + env.BOT_TOKEN;
 const CTH = { "content-type": "application/json" };
 
+// Keeps a prefetch alive with ctx.waitUntil (so an early return can never cut its I/O mid-way, which
+// matters because the content refresh is shared single-flight state) and hands the same promise back.
+function bgTrack(ctx, p) {
+  try { if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(Promise.resolve(p).catch(() => {})); } catch (_) {}
+  return p;
+}
+
 // ---------------------------------------------------------------------------
 // Slow-press diagnostics.
 // Every Bot API call is timed. A webhook that takes >= SLOW_PRESS_MS is written to a small D1 table
@@ -1414,7 +1469,7 @@ const CTH = { "content-type": "application/json" };
 // instances (Cloudflare runs several, and starts new ones often). Writes are throttled and the table is
 // trimmed, so this stays far below the free-plan limits. Nothing here ever runs on the reply path.
 // ---------------------------------------------------------------------------
-const SLOW_PRESS_MS = 300;
+const SLOW_PRESS_MS = 150;
 const REQ_STATS = Symbol.for("bot.requestStats");
 const TG_CALL_LOG = [];            // {t0,t1,method,chat}
 let ISOLATE_STARTED = 0;           // set on the first request (Date.now() is not reliable while the module loads)
@@ -1822,6 +1877,9 @@ async function sendAllContents(env, chat_id, node, options = {}) {
   const markKeyboardConsumed = sent => {
     if (sent && replyKeyboard) keyboardConsumed = true;
   };
+  // deferLast: the final single message is RETURNED (as a Bot API method object) instead of sent, so the
+  // caller can put it in the webhook response. Only for short sequences, where flood limits never apply.
+  const deferLast = !!(options && options.deferLast) && steps.length <= DEFER_LAST_MAX_STEPS;
 
   // Strictly in order. Albums are ALWAYS sent as ONE intact sendMediaGroup call
   // (never split). A refreshed reply keyboard rides on the first non-album message
@@ -1841,10 +1899,68 @@ async function sendAllContents(env, chat_id, node, options = {}) {
         }
       }
     } else {
+      if (deferLast && s === steps.length - 1) {
+        const m = buildOneUserMethod(chat_id, node, step.tag, urlInTexts, takeKeyboard());
+        if (m) return m;
+        if (m === false) continue; // nothing to send for this tag (e.g. a link already shown in a text)
+      }
       const sent = await sendOneUser(env, chat_id, node, step.tag, urlInTexts, takeKeyboard());
       markKeyboardConsumed(sent);
     }
   }
+  return null;
+}
+
+const DEFER_LAST_MAX_STEPS = 4;
+
+// True when sendAllContents(node) would have at least one step to deliver.
+function contentHasSteps(node) {
+  if (!node) return false;
+  ensureDisplay(node);
+  const order = (node.display && node.display.length) ? node.display : [];
+  return order.length > 0;
+}
+
+// sendMessage as a webhook-reply method object, or null when it must go through tgSend
+// (HTML parse_mode needs the plain-text fallback; empty text must keep the old error path).
+function tgMessageMethod(chat_id, text, extra) {
+  const t = typeof text === "string" ? text : (text == null ? "" : String(text));
+  if (!t || t.includes('<a href="tg://user?id=')) return null;
+  const p = Object.assign({}, extra || {});
+  if (p.parse_mode) return null;
+  delete p.skipBlockCheck; delete p.skipLog; delete p.noScope; delete p.skipMonitor;
+  if (p.reply_markup == null) delete p.reply_markup;
+  return Object.assign({ method: "sendMessage", chat_id, text: t }, p);
+}
+
+// Same message sendOneUser would send, as a method object. false = nothing to send, null = send normally.
+function buildOneUserMethod(chat_id, node, tag, urlInTexts, replyKeyboard) {
+  const [kind, idxStr] = String(tag).split(":");
+  const idx = parseInt(idxStr || "0", 10);
+  const extra = replyKeyboard ? { reply_markup: replyKeyboard } : {};
+  if (kind === "N") {
+    const notes = node.notes || [];
+    if (notes[idx] == null) return false;
+    return tgMessageMethod(chat_id, String(notes[idx] || ""), extra);
+  }
+  if (kind === "U") {
+    const urls = node.urls || [];
+    if (urls[idx] == null) return false;
+    const u = urls[idx];
+    if (urlInTexts && urlInTexts.has(u)) return false;
+    return tgMessageMethod(chat_id, u, extra);
+  }
+  if (kind === "F") {
+    const f = (node.files || [])[idx];
+    if (!f || !f.id) return false;
+    const k = f.type === "photo" ? "photo" : f.type === "video" ? "video" : f.type === "audio" ? "audio" : f.type === "voice" ? "voice" : f.type === "sticker" ? "sticker" : "document";
+    const endpoint = k === "photo" ? "sendPhoto" : k === "video" ? "sendVideo" : k === "audio" ? "sendAudio" : k === "voice" ? "sendVoice" : k === "sticker" ? "sendSticker" : "sendDocument";
+    const m = Object.assign({ method: endpoint, chat_id }, extra);
+    m[k] = f.id;
+    if (k !== "sticker" && f.caption) m.caption = f.caption;
+    return m;
+  }
+  return false;
 }
 
 async function sendOneUser(env, chat_id, node, tag, urlInTexts, replyKeyboard = null) {
@@ -1935,10 +2051,15 @@ const CONTENT_CACHE_FRESH_MS = 2 * 60 * 1000;
 const CONTENT_CACHE_STALE_MAX_MS = 15 * 60 * 1000; // never serve a snapshot older than fresh + this without waiting for a refresh
 const CONTENT_REFRESH_RETRY_MS = 10 * 1000;        // after a FAILED background refresh, wait this long before trying again
 const CACHE_TTL_MS = CONTENT_CACHE_FRESH_MS;       // published content RAM cache per isolate
-const EDGE_DB_CACHE_TTL_SEC = 20; // short cross-isolate PoP accelerator (refreshes always compare it with KV and keep the newest version)
+// Cross-isolate PoP accelerator. A NEW isolate answers from this copy at once (Cache API, ~1 ms, no KV read)
+// while the KV read finishes in the background and replaces it if KV is newer. Admin Save writes the new
+// version here too, and a reply button that is newer than the cache always forces a KV read, so a longer
+// TTL never shows stale menus. Cache API storage is free and does not count against KV limits.
+const EDGE_DB_CACHE_TTL_SEC = 300;
 let CONTENT_BG_RETRY_AT = 0;
 let CONTENT_LOAD_IN_FLIGHT = null; // single-flight published-content refresh
-const EDGE_BLOCK_CACHE_TTL_SEC = 60; // short-lived per-user ban cache at the edge
+const EDGE_BLOCK_CACHE_TTL_SEC = 300; // per-user ban cache at the edge (webhook path; admin bans rewrite it instantly)
+const EDGE_BLOCK_MINIAPP_MAX_AGE_SEC = 60; // Mini App requests come from other PoPs: keep the old 60 s there
 const EDGE_CACHE_BASE = "https://noxgifts-fast-cache.invalid";
 
 function getEdgeCache() {
@@ -1981,7 +2102,25 @@ async function edgeDbPut(env, snapshot) {
   } catch (_) {}
 }
 
-async function edgeBlockGet(userId) {
+// Edge ban entry body: "<mode>|<written-at ms>". Every ban/unban by an admin rewrites the entry at the
+// webhook PoP immediately (adminUserSetBlock), and active users are re-read from D1 every 2 minutes by the
+// refresh-ahead, so the chat bot can safely trust the edge copy for EDGE_BLOCK_CACHE_TTL_SEC. Requests that
+// arrive at OTHER PoPs (the Mini App, from the user's own browser) pass a shorter maxAgeSec, which keeps the
+// old 60-second propagation there.
+async function edgeDbPutRaw(rawText) {
+  const cache = getEdgeCache();
+  if (!cache || !rawText) return;
+  try {
+    await cache.put(
+      edgeCacheRequest("/db"),
+      new Response(rawText, {
+        headers: { "content-type": "application/json", "cache-control": "public, max-age=" + EDGE_DB_CACHE_TTL_SEC }
+      })
+    );
+  } catch (_) {}
+}
+
+async function edgeBlockGet(userId, maxAgeSec) {
   const cache = getEdgeCache();
   if (!cache) return null;
   try {
@@ -1989,7 +2128,12 @@ async function edgeBlockGet(userId) {
     if (!hit) return null;
     const txt = await hit.text();
     if (txt === "") return 0;
-    const n = Number(txt);
+    const bar = txt.indexOf("|");
+    const n = Number(bar >= 0 ? txt.slice(0, bar) : txt);
+    if (bar >= 0 && maxAgeSec) {
+      const at = Number(txt.slice(bar + 1)) || 0;
+      if (!at || (Date.now() - at) > maxAgeSec * 1000) return null;
+    }
     return Number.isFinite(n) ? n : null;
   } catch (_) {
     return null;
@@ -2002,7 +2146,7 @@ async function edgeBlockPut(userId, val) {
   try {
     await cache.put(
       edgeCacheRequest("/blocked/" + encodeURIComponent(String(userId))),
-      new Response(String(Number(val) || 0), {
+      new Response(String(Number(val) || 0) + "|" + Date.now(), {
         headers: { "cache-control": "public, max-age=" + EDGE_BLOCK_CACHE_TTL_SEC }
       })
     );
@@ -2023,6 +2167,7 @@ const NONMEMBER_EDGE_TTL_SEC = 10;
 const MEMBERSHIP_ERROR_COOLDOWN_MS = 8 * 1000;  // Telegram error / 429: do not hammer the API
 const MEMBERSHIP_REFRESH_AHEAD_MS = 30 * 1000;  // active members are re-verified in the background during the last 30 s of their 2-minute window
 const MEMBERSHIP_BG_INFLIGHT = new Map();
+const MEMBERSHIP_STALE_OK_MS = 30 * 60 * 1000; // a member verified in the last 30 min is answered instantly while being re-checked in the background
 
 // A required chat means the gate is ON. A missing checker token no longer silently disables it.
 function membershipCheckerConfigured(env) {
@@ -2048,6 +2193,9 @@ function membershipEdgeKey(chatId, userId) {
   return "/membership/" + encodeURIComponent(String(chatId)) + "/" + encodeURIComponent(String(userId));
 }
 
+// Returns 1 / 0 for a fresh entry, null on a miss. A confirmed MEMBER whose 2-minute window has passed but
+// who was verified within MEMBERSHIP_STALE_OK_MS returns { stale: 1 }: the press is answered at once and the
+// re-check runs in the background (a user who really left is cut off by that re-check, from the next press on).
 async function membershipEdgeGet(chatId, userId) {
   const cache = getEdgeCache();
   if (!cache) return null;
@@ -2056,9 +2204,14 @@ async function membershipEdgeGet(chatId, userId) {
     if (!hit) return null;
     const obj = await hit.json().catch(() => null);
     if (!obj || typeof obj !== "object") return null;
-    if (obj.exp && Number(obj.exp) <= Date.now()) return null;
     const v = Number(obj.v);
-    return v === 1 || v === 0 ? v : null;
+    if (v !== 1 && v !== 0) return null;
+    const t = Date.now();
+    if (obj.exp && Number(obj.exp) <= t) {
+      if (v === 1 && obj.stale && Number(obj.stale) > t) return { stale: 1 };
+      return null;
+    }
+    return v;
   } catch (_) {
     return null;
   }
@@ -2068,10 +2221,16 @@ async function membershipEdgePut(chatId, userId, value, ttlSec) {
   const cache = getEdgeCache();
   if (!cache) return;
   try {
+    const v = Number(value) === 1 ? 1 : 0;
+    const t = Date.now();
+    const exp = t + (Number(ttlSec) * 1000);
+    const body = { v, exp };
+    let maxAge = Number(ttlSec) || 15;
+    if (v === 1) { body.stale = t + MEMBERSHIP_STALE_OK_MS; maxAge = Math.ceil(MEMBERSHIP_STALE_OK_MS / 1000); }
     await cache.put(
       edgeCacheRequest(membershipEdgeKey(chatId, userId)),
-      new Response(JSON.stringify({ v: Number(value) === 1 ? 1 : 0, exp: Date.now() + (Number(ttlSec) * 1000) }), {
-        headers: { "content-type": "application/json", "cache-control": "public, max-age=" + String(Number(ttlSec) || 15) }
+      new Response(JSON.stringify(body), {
+        headers: { "content-type": "application/json", "cache-control": "public, max-age=" + String(maxAge) }
       })
     );
   } catch (_) {}
@@ -2201,7 +2360,14 @@ async function checkRequiredMembership(env, userId, options) {
     }
 
     const edge = await membershipEdgeGet(chatId, uid);
-    if (edge !== null) {
+    if (edge && typeof edge === "object" && edge.stale && reqCtx(env)) {
+      // Known member, 2-minute window just passed: answer now, re-verify in the background.
+      // The short RAM entry keeps the next presses off the edge until the re-check lands.
+      membershipRamPut(uid, chatId, 1, MEMBERSHIP_REFRESH_AHEAD_MS);
+      scheduleMembershipRefresh(env, uid, chatId);
+      return { configured: true, ok: true, member: true };
+    }
+    if (edge === 1 || edge === 0) {
       membershipRamPut(uid, chatId, edge, edge === 1 ? MEMBERSHIP_CACHE_TTL_MS : NONMEMBER_CACHE_TTL_MS);
       return { configured: true, ok: true, member: edge === 1 };
     }
@@ -2417,13 +2583,47 @@ function normalizePathStorageId(keyStr) {
   return s;
 }
 
-async function d1GetPath(env, user_id, root_id, counters) {
+// Starts the (RAM ->) D1 path read early, in parallel with the other gates. Caches a real row exactly
+// like d1GetPath does; returns null when there is no row (d1GetPath then applies the root fallback).
+async function d1PrefetchPath(env, user_id, counters) {
+  const keyStr = String(user_id);
+  const hit = cacheGet(MEM.paths, keyStr);
+  if (hit) return Array.isArray(hit) ? hit.slice() : hit;
+  try {
+    const db = env && env.SQL;
+    if (!db) return null;
+    bump(counters, "d1_reads");
+    const row = await db.prepare("SELECT path_str FROM paths WHERE user_id=?1").bind(normalizePathStorageId(keyStr)).first();
+    if (row && row.path_str) {
+      const arr = unpackPath(row.path_str, null).filter(x => x != null);
+      if (arr.length) {
+        // Never overwrite a newer path that this isolate stored while the read was in flight.
+        if (!cacheGet(MEM.paths, keyStr)) cachePut(MEM.paths, keyStr, arr.slice());
+        return arr.slice();
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function d1GetPath(env, user_id, root_id, counters, prefetched) {
   const keyStr = String(user_id);
   const d1UserId = normalizePathStorageId(keyStr);
   const hit = cacheGet(MEM.paths, keyStr);
   // Never hand the mutable cached array to callers. Admin/user Back handlers
   // use pop(), and returning the shared array creates cross-request path races.
   if (hit) return Array.isArray(hit) ? hit.slice() : hit;
+
+  if (prefetched) {
+    let arr = null;
+    try { arr = await prefetched; } catch (_) {}
+    const hit2 = cacheGet(MEM.paths, keyStr);
+    if (hit2) return Array.isArray(hit2) ? hit2.slice() : hit2;
+    if (Array.isArray(arr) && arr.length) return arr.slice();
+    const init0 = [root_id];
+    cachePut(MEM.paths, keyStr, init0);
+    return init0;
+  }
 
   // USER + ADMIN PATHS: D1 is the durable fallback after the local RAM cache misses.
   // Admin paths use a negative user_id key and therefore cannot collide with user paths.
@@ -2918,15 +3118,18 @@ async function refreshPublishedContentFromGlobalCache(env, ctx = null, counters 
 }
 
 // Single-flight refresh of the published snapshot from KV + edge cache (never from D1).
+let CONTENT_EDGE_IN_FLIGHT = null; // edge-copy half of the current refresh (lets a cold isolate answer before KV returns)
 function startContentRefresh(env, ctx, counters) {
-  if (CONTENT_LOAD_IN_FLIGHT) return { promise: CONTENT_LOAD_IN_FLIGHT, started: false };
+  if (CONTENT_LOAD_IN_FLIGHT) return { promise: CONTENT_LOAD_IN_FLIGHT, started: false, edgePromise: CONTENT_EDGE_IN_FLIGHT };
 
+  const edgePromise = edgeDbGet().catch(() => null);
   const p = (async () => {
     KV_CACHE_STATS.db_misses++;
 
     let kvVal = null;
     let edgeVal = null;
     let kvError = null;
+    let kvRaw = null;
 
     // Refresh both accelerators in parallel. There is still only one KV read
     // per active isolate/cache-refresh window, and the higher valid version wins.
@@ -2936,6 +3139,7 @@ function startContentRefresh(env, ctx, counters) {
             bump(counters, "kv_reads");
             const raw = await env.DB.get(DB_KEY);
             if (!raw) return null;
+            kvRaw = raw;
             try { return JSON.parse(raw); } catch (_) { return null; }
           } catch (e) {
             kvError = e;
@@ -2944,7 +3148,6 @@ function startContentRefresh(env, ctx, counters) {
         })()
       : Promise.resolve(null);
 
-    const edgePromise = edgeDbGet().catch(() => null);
     [kvVal, edgeVal] = await Promise.all([kvPromise, edgePromise]);
 
     const validKv = contentCacheIntegrity(kvVal);
@@ -2964,6 +3167,10 @@ function startContentRefresh(env, ctx, counters) {
       if (validEdge && chosen === edgeVal) {
         // Keep the selected snapshot available at this PoP for the next refresh.
         try { if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(edgeDbPut(env, edgeVal).catch(() => {})); } catch (_) {}
+      } else if (chosen === kvVal && kvRaw && (!validEdge || Number(edgeVal._v || 0) < Number(kvVal._v || 0))) {
+        // Edge copy missing/older: store KV's raw text there (no JSON.stringify CPU), so the next NEW
+        // isolate at this PoP starts from the Cache API instead of waiting for KV.
+        try { if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(edgeDbPutRaw(kvRaw).catch(() => {})); } catch (_) {}
       }
       if (kvError) console.warn("CONTENT_CACHE_KV_READ_ERROR:", kvError && kvError.message ? kvError.message : String(kvError));
       return chosen;
@@ -2990,9 +3197,35 @@ function startContentRefresh(env, ctx, counters) {
   })();
 
   CONTENT_LOAD_IN_FLIGHT = p;
+  CONTENT_EDGE_IN_FLIGHT = edgePromise;
   // Clear the single-flight slot when this very refresh is done (never clear a newer one).
-  p.then(() => {}, () => {}).then(() => { if (CONTENT_LOAD_IN_FLIGHT === p) CONTENT_LOAD_IN_FLIGHT = null; });
-  return { promise: p, started: true };
+  p.then(() => {}, () => {}).then(() => {
+    if (CONTENT_LOAD_IN_FLIGHT === p) { CONTENT_LOAD_IN_FLIGHT = null; CONTENT_EDGE_IN_FLIGHT = null; }
+  });
+  return { promise: p, started: true, edgePromise };
+}
+
+// Cold isolate (nothing in RAM): answer from whichever valid source arrives first. The edge copy normally
+// wins (~1 ms vs a KV read); the full refresh keeps running in the background, compares it with KV and keeps
+// the newest version in RAM for the following presses.
+async function contentFirstAvailable(env, ctx, counters) {
+  const r = startContentRefresh(env, ctx, counters);
+  const bgCtx = ctx || reqCtx(env);
+  if (r.started && bgCtx) { try { bgCtx.waitUntil(r.promise.catch(() => null)); } catch (_) {} }
+  if (!r.edgePromise) return r.promise;
+  const fromEdge = r.edgePromise.then((ev) => {
+    if (!ev || typeof ev !== "object" || !contentCacheIntegrityCached(ev)) return r.promise;
+    // Never let a cold edge copy win over a newer snapshot this isolate already holds.
+    const cur = GLOBAL_DB_CACHE.value;
+    if (cur && (Number(cur._v) || 0) > (Number(ev._v) || 0)) return cur;
+    ev._v = Number(ev._v) || 0;
+    if (!GLOBAL_DB_CACHE.value && CONTENT_LOAD_IN_FLIGHT === r.promise) {
+      // Serve it to the next presses too (stale-while-revalidate) until the KV comparison lands.
+      GLOBAL_DB_CACHE = { value: ev, expiresAt: now() };
+    }
+    return ev;
+  });
+  return Promise.race([r.promise, fromEdge]);
 }
 
 async function loadUserContentCacheOnly(env, ctx, counters, options = {}) {
@@ -3036,18 +3269,18 @@ async function loadUserContentCacheOnly(env, ctx, counters, options = {}) {
     }
   }
 
-  if (!forceRefresh && CONTENT_LOAD_IN_FLIGHT) return CONTENT_LOAD_IN_FLIGHT;
-
   if (forceRefresh) {
     const fresh = await refreshPublishedContentFromGlobalCache(env, ctx, counters);
     if (fresh) return fresh;
+    return startContentRefresh(env, ctx, counters).promise;
   }
 
-  return startContentRefresh(env, ctx, counters).promise;
+  return contentFirstAvailable(env, ctx, counters);
 }
 
-async function getBlockedModeUserFast(env, userId, ctx) {
+async function getBlockedModeUserFast(env, userId, ctx, opts) {
   const numId = Number(userId);
+  const edgeMaxAgeSec = (opts && opts.edgeMaxAgeSec) || 0;
   if (!numId) return 0;
 
   try {
@@ -3059,7 +3292,7 @@ async function getBlockedModeUserFast(env, userId, ctx) {
   } catch (_) {}
 
   try {
-    const edgeVal = await edgeBlockGet(numId);
+    const edgeVal = await edgeBlockGet(numId, edgeMaxAgeSec);
     if (edgeVal !== null && edgeVal !== undefined) {
       const val = Number(edgeVal) || 0;
       setUserRecord(numId, { _blk: { val, exp: Date.now() + BLOCK_RAM_TTL_MS } }, BLOCK_RAM_TTL_MS);
@@ -3090,7 +3323,7 @@ async function getBlockedModeUserFast(env, userId, ctx) {
   return val;
 }
 
-async function handleFastUserInlineCallback({ env, ctx, update, cq, chatId, from, updateId, counters, perf, ok }) {
+async function handleFastUserInlineCallback({ env, ctx, update, cq, chatId, from, updateId, counters, perf, ok, preBlkP, preDbP }) {
   const cqChatId = cq && cq.message && cq.message.chat ? cq.message.chat.id : chatId;
   const cqMsgId = cq && cq.message ? cq.message.message_id : null;
   const cqData = String((cq && cq.data) || "");
@@ -3102,7 +3335,7 @@ async function handleFastUserInlineCallback({ env, ctx, update, cq, chatId, from
   // Back gets a dedicated micro-cache containing the already-rendered parent menu.
   // This lets a repeat Back click skip the full DB snapshot entirely.
   const blkStart = performance.now();
-  const blkPromise = getBlockedModeUserFast(env, uid, ctx)
+  const blkPromise = Promise.resolve((preBlkP && from && uid === from.id) ? preBlkP : getBlockedModeUserFast(env, uid, ctx))
     .catch(() => 0)
     .finally(() => { perf.blk = performance.now() - blkStart; });
 
@@ -3110,7 +3343,7 @@ async function handleFastUserInlineCallback({ env, ctx, update, cq, chatId, from
   let dbStart = performance.now();
   // USER NAVIGATION: cache-only. Never reconstruct the full content snapshot from D1
   // on a normal user navigation cache miss.
-  dbPromise = loadUserContentCacheOnly(env, ctx, counters)
+  dbPromise = Promise.resolve(preDbP || loadUserContentCacheOnly(env, ctx, counters))
     .catch(err => { console.error("Fast user cache-only load error:", err); return null; })
     .finally(() => { perf.db = performance.now() - dbStart; });
 
@@ -3479,6 +3712,15 @@ function encodeReplyButtonText(label, parentId, childId, version = 0) {
     encodeReplyMetaNumber(version) + REPLY_META_END;
 }
 
+// Back button of a Reply Keyboard: carries the id of the menu it belongs to (child slot = 0), so a Back press
+// knows where it is without reading the user's path from D1. Old keyboards (plain "Back") still work.
+function encodeReplyNavText(label, nodeId, version = 0) {
+  return String(label || "").trim() + REPLY_META_START +
+    encodeReplyMetaNumber(nodeId) + REPLY_META_SEP +
+    encodeReplyMetaNumber(0) + REPLY_META_SEP +
+    encodeReplyMetaNumber(version) + REPLY_META_END;
+}
+
 function decodeReplyButtonText(rawText) {
   const raw = String(rawText || "");
   const start = raw.lastIndexOf(REPLY_META_START);
@@ -3493,6 +3735,9 @@ function decodeReplyButtonText(rawText) {
   const parentId = decodeReplyMetaNumber(fields[0]);
   const childId = decodeReplyMetaNumber(fields[1]);
   const version = fields.length >= 3 ? decodeReplyMetaNumber(fields[2]) : null;
+  if (Number.isFinite(parentId) && parentId > 0 && childId === 0) {
+    return { label: raw.slice(0, start).trim(), target: null, navNode: parentId, version: Number.isFinite(version) ? version : null };
+  }
   if (!Number.isFinite(parentId) || !Number.isFinite(childId) || parentId <= 0 || childId <= 0) {
     return { label: raw.slice(0, start).trim(), target: null };
   }
@@ -3555,7 +3800,7 @@ function userInlineKbFromNode(db, node, isDirectChildHint) {
 // User Reply Keyboard: Back/Home controls apply to navigation menus only.
 function replyKbFromNode(db, node, isDirectChildHint) {
   if (!node) return undefined;
-  const directKey = isDirectChildHint === true ? "_rkbV2Direct" : "_rkbV2Normal";
+  const directKey = isDirectChildHint === true ? "_rkbV3Direct" : "_rkbV3Normal";
   if (node[directKey] !== undefined) {
     return node[directKey];
   }
@@ -3578,27 +3823,31 @@ function replyKbFromNode(db, node, isDirectChildHint) {
 
   // If node has NO children, return undefined (do NOT create Back/Home only menu)
   if (!baseRows.length) {
-    node[directKey] = undefined;
+    try {
+      Object.defineProperty(node, directKey, { value: undefined, writable: true, configurable: true, enumerable: false });
+    } catch (_) { node[directKey] = undefined; }
     return undefined;
   }
 
   const atRoot = Number(node && node.id) === Number(db && db.root_id);
 
   if (!atRoot) {
+    const backText = encodeReplyNavText(BACK_LABEL, Number(node.id), Number(db && db._v) || 0);
     if (isDirectChildHint === true) {
-      baseRows.push([{ text: BACK_LABEL }]);
+      baseRows.push([{ text: backText }]);
     } else {
-      baseRows.push([{ text: BACK_LABEL }, { text: HOME_LABEL }]);
+      baseRows.push([{ text: backText }, { text: HOME_LABEL }]);
     }
   }
   const result = {
-    keyboard: atRoot
-      ? baseRows.map(row => row.filter(btn => btn && btn.text !== BACK_LABEL && btn.text !== HOME_LABEL)).filter(r => r.length > 0)
-      : baseRows,
+    keyboard: baseRows,
     resize_keyboard: true,
     one_time_keyboard: false
   };
-  node[directKey] = result;
+  // Runtime-only cache: non-enumerable, so it is never written into KV / edge / session JSON.
+  try {
+    Object.defineProperty(node, directKey, { value: result, writable: true, configurable: true, enumerable: false });
+  } catch (_) { node[directKey] = result; }
   return result;
 }
 
@@ -9160,7 +9409,7 @@ function reqCtx(env) {
 // to the monitor admin). OFF by design: only Mini App opens are monitored. Set to true to bring it back.
 const MONITOR_CHAT_ACTIVITY = false;
 // Shown by the admin command /monitor, so you can see which version is really deployed.
-const BUILD_ID = "fast-2026-10-15-g (perf)";
+const BUILD_ID = "turbo-2026-12-07 (speed)";
 
 const MON_CHAINS = new Map();
 function monitorOutgoing(env, sourceChatId, messageIds) {
